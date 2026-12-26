@@ -11,6 +11,7 @@ import { ARCHIVED_NOTICE } from './result-text.js';
 import { readDispatchOutcome } from './turns.js';
 import { createSessionReport } from '../openchamber-control/session-report.js';
 import { mergeMetadataPatch } from '../openchamber-sessions/session-metadata-store.js';
+import { createLeadHandover } from '../session-lead/handover.js';
 import { createWatchRuntime } from '../watch/runtime.js';
 
 const temporaryDirectories = [];
@@ -318,8 +319,153 @@ describe('a lead whose reports are batched', () => {
       run.emit({ type: 'session.status', properties: { sessionID: id, status: { type: 'idle' } } });
     };
     const reported = (count) => vi.waitFor(() => expect(watch.read('ses_parent', {}).events).toHaveLength(count));
-    return { ...run, openCode, sent, watch, child, end, reported };
+    /** Hands an existing session with one finished turn to the lead through the real hand-over, which sends it no prompt. */
+    const handOver = async (id) => {
+      const { sessions, records } = openCode.state;
+      sessions.ses_parent = { id: 'ses_parent', metadata: { openchamber: { lead: { at: 1 } } } };
+      sessions[id] = { id, title: 'Old work' };
+      records[id] = [user(1), assistant('Old answer', 2), idle('succeeded', 3)];
+      openCode.state.unreported.add(id);
+      const client = {
+        session: {
+          get: async ({ sessionID }) => sessions[sessionID],
+          update: async ({ sessionID, permissions }) => { sessions[sessionID] = { ...sessions[sessionID], permissions }; },
+          synthetic: async () => {},
+        },
+        message: { list: async ({ sessionID }) => ({ data: [...records[sessionID]].reverse() }) },
+      };
+      await createLeadHandover({
+        resolveSessionDirectory: async () => '/repo',
+        readSessionMetadata: async (sessionId) => sessions[sessionId].metadata,
+        updateMetadata: async (sessionId, decide) => {
+          const patch = decide(sessions[sessionId].metadata);
+          if (patch) sessions[sessionId] = { ...sessions[sessionId], metadata: mergeMetadataPatch(sessions[sessionId].metadata ?? {}, patch) };
+          return { changed: patch !== null };
+        },
+        openCode: () => client,
+        isBusy: async (sessionId) => Boolean(openCode.state.active[sessionId]),
+        registerResult: run.runtime.register,
+        createError: (message, status) => Object.assign(new Error(message), { status }),
+        now: () => 1_000,
+      }).handOver(id, 'ses_parent');
+    };
+    return { ...run, openCode, sent, watch, child, end, reported, handOver };
   };
+
+  it.each([
+    ['with only the session that reports', false],
+    ['with an idle session that was handed to it and got no prompt', true],
+  ])('gets a finished report at once %s', async (_, handedOver) => {
+    const { runtime, sent, watch, child, end, reported, handOver } = await start();
+    if (handedOver) {
+      await handOver('ses_old');
+      await settle();
+      expect(runtime.pending()).toEqual([expect.objectContaining({ sessionId: 'ses_old', follow: true, afterIdleId: 'msg_i3' })]);
+    }
+    await child('ses_one');
+    end('ses_one');
+    await reported(1);
+    await settle();
+    // Past every timer and tick, so only what the entries say can still hold the batch.
+    await runtime.flushWhenNobodyWorks('ses_parent');
+    await settle();
+    expect({
+      team: await runtime.readTeam('ses_parent'),
+      batches: sent.length,
+      nextDueAt: watch.subscriptions('ses_parent')[0].nextDueAt,
+    }).toEqual({
+      team: [...(handedOver ? [{ sessionId: 'ses_old', state: 'stopped' }] : []), { sessionId: 'ses_one', state: 'stopped' }],
+      batches: 1,
+      nextDueAt: null,
+    });
+  });
+
+  const standingOf = async (runtime, id) => (await runtime.readTeam('ses_parent')).find(({ sessionId }) => sessionId === id).state;
+  const entryOf = (runtime, id) => runtime.pending().find(({ sessionId }) => sessionId === id);
+  it('waits for the turn of a session that ran when it was handed over', async () => {
+    const { runtime, openCode, sent, child, end, reported, handOver } = await start();
+    openCode.state.active.ses_old = { type: 'running' };
+    await handOver('ses_old');
+    openCode.state.records.ses_old.push(user(10));
+    await child('ses_one');
+    end('ses_one');
+    await reported(1);
+    await settle();
+    expect(await standingOf(runtime, 'ses_old')).toBe('working');
+    expect(sent).toEqual([]);
+
+    // Between the end of the run and its idle record the answer is still owed.
+    delete openCode.state.active.ses_old;
+    await runtime.flushWhenNobodyWorks('ses_parent');
+    await settle();
+    expect(entryOf(runtime, 'ses_old').awaitingTurn).toBe(true);
+    expect(sent).toEqual([]);
+
+    openCode.state.unreported.delete('ses_old');
+    end('ses_old');
+    await reported(2);
+    await vi.waitFor(() => expect(sent).toHaveLength(1));
+    expect(sent[0].metadata.count).toBe(2);
+  });
+
+  it('counts a session handed over idle as working again once it is prompted, and delivers that turn', async () => {
+    const { runtime, openCode, sent, child, end, reported, handOver } = await start();
+    await handOver('ses_old');
+    await settle();
+    expect(await standingOf(runtime, 'ses_old')).toBe('stopped');
+
+    // Neither running nor in the inbox: only the entry says that an answer is owed.
+    await runtime.register({ parentSessionId: 'ses_parent', sessionId: 'ses_old', dispatchedAt: 2_000, afterIdleId: 'msg_i3', prompt: { id: 'msg_next' } });
+    await child('ses_one');
+    end('ses_one');
+    await reported(1);
+    await settle();
+    expect(await standingOf(runtime, 'ses_old')).toBe('working');
+    expect(sent).toEqual([]);
+
+    openCode.state.unreported.delete('ses_old');
+    openCode.state.records.ses_old.push({ ...user(10), id: 'msg_next' });
+    end('ses_old');
+    await vi.waitFor(() => expect(openCode.state.synthetic.some(({ sessionID, text }) => sessionID === 'ses_parent' && text.includes('Answer of ses_old'))).toBe(true));
+    await vi.waitFor(() => expect(sent).toHaveLength(1));
+  });
+
+  it('delivers a turn the user started in a session handed over idle', async () => {
+    const { openCode, watch, end, reported, handOver } = await start();
+    await handOver('ses_old');
+    await settle();
+    openCode.state.unreported.delete('ses_old');
+    openCode.state.records.ses_old.push(user(10));
+    end('ses_old');
+    await reported(1);
+    expect(watch.read('ses_parent', {}).events[0].text).toContain('Answer of ses_old');
+  });
+
+  it('releases a batch that an older server held for a session handed over idle', async () => {
+    const first = await start();
+    first.openCode.state.active.ses_old = { type: 'running' };
+    await first.handOver('ses_old');
+    await first.child('ses_one');
+    first.end('ses_one');
+    await first.reported(1);
+    await settle();
+    await first.runtime.flush();
+    first.runtime.stop();
+    expect(first.sent).toEqual([]);
+    const file = path.join(first.dataDir, 'dispatch-results.json');
+    const saved = async () => JSON.parse(await fs.readFile(file, 'utf8')).entries.find(({ sessionId }) => sessionId === 'ses_old');
+    // What a server without this check left behind: idle, answered long ago, still marked.
+    expect(await saved()).toMatchObject({ awaitingTurn: true, afterIdleId: 'msg_i3', follow: true });
+    delete first.openCode.state.active.ses_old;
+
+    const { runtime } = await createRuntime({ dataDir: first.dataDir, openCode: first.openCode, watchReports: first.watch.reports, now: () => 1_000 });
+    runtime.start();
+    await vi.waitFor(() => expect(first.sent).toHaveLength(1));
+    expect(await standingOf(runtime, 'ses_old')).toBe('stopped');
+    await runtime.flush();
+    expect(await saved()).toBeDefined();
+    expect((await saved()).awaitingTurn).toBeUndefined();
+  });
 
   it.each([
     [49, 2, false, ' · 2 compactions', 0],
