@@ -34,6 +34,8 @@ interface TeamStandingOptions {
 const SHOWN = 8;
 const promptSchema = z.object({ type: z.literal('user') });
 
+const holdsPrompt = (inbox: unknown[]) => inbox.some((item) => promptSchema.safeParse(item).success);
+
 const isWorking = ({ state }: AgentStanding) => state === 'working';
 
 const standingOf = (entry: DispatchEntry, running: boolean, unsettled: boolean): AgentStanding => {
@@ -59,7 +61,7 @@ export const createTeamStanding = ({ watchReports, readRemoteTeam, entries, load
   const withInboxes = async ({ local, remote }: NonNullable<Awaited<ReturnType<typeof readStandings>>>) => {
     const inboxes = await Promise.all(local.map(async (agent) => (isWorking(agent) ? [] : readInbox(agent.sessionId))));
     if (inboxes.includes(null)) return null;
-    const prompted = local.map((agent, index): AgentStanding => (inboxes[index]?.some((item) => promptSchema.safeParse(item).success)
+    const prompted = local.map((agent, index): AgentStanding => (holdsPrompt(inboxes[index] ?? [])
       ? { sessionId: agent.sessionId, state: 'working' }
       : agent));
     return [...prompted, ...remote];
