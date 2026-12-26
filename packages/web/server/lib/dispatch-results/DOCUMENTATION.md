@@ -157,15 +157,16 @@ answer itself, so no agent waits for a message that cannot come.
 
 A hand-over registers an idle session without a prompt, so no turn comes that
 would clear its `awaitingTurn`, and its lead's batch would wait for it. The entry
-cannot tell: a fork that was just prompted has the same fields. So the tick asks
-OpenCode and clears the mark of a local follower with a cursor and no recorded
+cannot tell: a new child or fork that was just prompted has the same fields. So
+the tick asks OpenCode and clears the mark of a local follower with no recorded
 prompt (`promptedAt`, `asked`) only when the session does not run, its inbox
 holds no user prompt, and its history has no unended turn and none after the
-cursor. The inbox is read before the history, because a prompt that starts in
-between moves from one to the other. A failed read keeps the mark and is tried
-again. The same tick clears the mark from entries an older server saved. A
-session handed over without a cursor, or whose last turn has no idle record,
-keeps the mark until a turn is delivered.
+cursor, or after `dispatchedAt` without one. A child is registered after its
+prompt was sent, so the prompt is in one of the two. The inbox is read before the
+history, because a prompt that starts in between moves from one to the other. A
+failed read keeps the mark and is tried again. The same tick clears the mark from
+entries an older server saved. A last turn with no idle record keeps the mark,
+because OpenChamber may still resume it.
 
 ## When the turn is over
 
