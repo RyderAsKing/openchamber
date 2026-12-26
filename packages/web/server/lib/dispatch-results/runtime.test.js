@@ -454,9 +454,13 @@ describe('a lead whose reports are batched', () => {
     await vi.waitFor(() => expect(sent).toHaveLength(1));
   });
 
-  it('delivers a turn the user started in a session handed over idle', async () => {
+  it.each([
+    ['that has a finished turn', {}],
+    ['that never had a turn', { history: [] }],
+    ['whose history could not be read', { readable: false }],
+  ])('delivers a turn the user started in a session handed over idle %s', async (_, session) => {
     const { openCode, watch, end, reported, handOver } = await start();
-    await handOver('ses_old');
+    await handOver('ses_old', session);
     await settle();
     openCode.state.unreported.delete('ses_old');
     openCode.state.records.ses_old.push(user(10));
