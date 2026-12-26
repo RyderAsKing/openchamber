@@ -9,6 +9,7 @@ import {
 } from './runtime.js';
 import { ARCHIVED_NOTICE } from './result-text.js';
 import { readDispatchOutcome } from './turns.js';
+import { createResultReturns } from '../openchamber-control/result-returns.js';
 import { createSessionReport } from '../openchamber-control/session-report.js';
 import { mergeMetadataPatch } from '../openchamber-sessions/session-metadata-store.js';
 import { createLeadHandover } from '../session-lead/handover.js';
@@ -380,8 +381,23 @@ describe('a lead whose reports are batched', () => {
     });
   });
 
+  const queuedPrompt = { id: 'msg_next', type: 'user', payload: { text: 'go' }, delivery: 'queue' };
   const standingOf = async (runtime, id) => (await runtime.readTeam('ses_parent')).find(({ sessionId }) => sessionId === id).state;
   const entryOf = (runtime, id) => runtime.pending().find(({ sessionId }) => sessionId === id);
+  /** Runs `act` once, after OpenCode read the history of `id` and before that answer arrives. */
+  const afterHistoryRead = (openCode, id, act) => {
+    const answer = openCode.fetchImpl.getMockImplementation();
+    let done = false;
+    openCode.fetchImpl.mockImplementation(async (url, init) => {
+      const response = await answer(url, init);
+      if (!done && new URL(url).pathname.endsWith(`/${id}/message`)) {
+        done = true;
+        await act();
+      }
+      return response;
+    });
+  };
+
   it('waits for the turn of a session that ran when it was handed over', async () => {
     const { runtime, openCode, sent, child, end, reported, handOver } = await start();
     openCode.state.active.ses_old = { type: 'running' };
@@ -465,6 +481,77 @@ describe('a lead whose reports are batched', () => {
     await runtime.flush();
     expect(await saved()).toBeDefined();
     expect((await saved()).awaitingTurn).toBeUndefined();
+  });
+
+  const oldTurn = [user(1), assistant('Old answer', 2), idle('succeeded', 3)];
+  it.each([
+    ['a new child whose prompt is in the inbox', { action: 'create' }, [], [queuedPrompt]],
+    ['a new child whose first turn has not ended', { action: 'create' }, [user(5)], []],
+    ['a fork whose prompt is in the inbox', { action: 'fork', baselineIdleRecordId: 'msg_i3' }, oldTurn, [queuedPrompt]],
+    ['a fork whose first turn has not ended', { action: 'fork', baselineIdleRecordId: 'msg_i3' }, [...oldTurn, user(5)], []],
+    ['a session that was sent a prompt', { action: 'send', baselineIdleRecordId: 'msg_i3', assignmentId: 'msg_next' }, oldTurn, []],
+  ])('keeps waiting for %s, also after a restart', async (_, result, records, inbox) => {
+    const { runtime, openCode, dataDir } = await start();
+    openCode.state.sessions.ses_new = { id: 'ses_new', metadata: { openchamber: { kind: 'operator-child', parentID: 'ses_parent' } } };
+    openCode.state.records.ses_new = [...records];
+    openCode.state.inbox.ses_new = inbox;
+    const returns = createResultReturns({ dispatchResults: runtime, readSession: async () => openCode.state.sessions.ses_new });
+    const delivery = returns.assertReturnResult(`session.${result.action}`, { prompt: 'go' }, 'ses_parent');
+    expect(await returns.scheduleResultDelivery({ sessionId: 'ses_new', promptDispatched: true, ...result }, delivery, 1_000)).toMatchObject({ status: 'pending' });
+    await settle();
+    expect(entryOf(runtime, 'ses_new')).toMatchObject({ follow: true, awaitingTurn: true });
+    expect(await standingOf(runtime, 'ses_new')).toBe('working');
+    await runtime.flush();
+    runtime.stop();
+
+    const again = await createRuntime({ dataDir, openCode, now: () => 1_000 });
+    again.runtime.start();
+    await settle();
+    expect(entryOf(again.runtime, 'ses_new').awaitingTurn).toBe(true);
+    expect(await standingOf(again.runtime, 'ses_new')).toBe('working');
+  });
+
+  it('keeps waiting for a prompt that moves from the inbox to the history during the check', async () => {
+    const { runtime, openCode, handOver } = await start({ settleRecheckMs: 60_000 });
+    openCode.state.inbox.ses_old = [queuedPrompt];
+    afterHistoryRead(openCode, 'ses_old', () => {
+      openCode.state.inbox.ses_old = [];
+      openCode.state.records.ses_old.push({ ...user(10), id: 'msg_next' });
+    });
+    await handOver('ses_old');
+    await settle();
+    expect(openCode.state.inbox.ses_old).toEqual([]);
+    expect(entryOf(runtime, 'ses_old').awaitingTurn).toBe(true);
+  });
+
+  it('keeps waiting for a prompt whose entry is registered during the check', async () => {
+    const { runtime, openCode } = await start({ settleRecheckMs: 60_000 });
+    openCode.state.sessions.ses_fork = { id: 'ses_fork', metadata: { openchamber: { kind: 'operator-child', parentID: 'ses_parent' } } };
+    openCode.state.records.ses_fork = [...oldTurn];
+    afterHistoryRead(openCode, 'ses_fork', async () => {
+      openCode.state.inbox.ses_fork = [queuedPrompt];
+      await runtime.register({ parentSessionId: 'ses_parent', sessionId: 'ses_fork', dispatchedAt: 1_000, afterIdleId: 'msg_i3' });
+    });
+    await runtime.register({ parentSessionId: 'ses_other', sessionId: 'ses_fork', dispatchedAt: 900, afterIdleId: 'msg_i3' });
+    await settle();
+    expect(runtime.pending().find(({ parentSessionId }) => parentSessionId === 'ses_parent')).toMatchObject({ follow: true, awaitingTurn: true });
+  });
+
+  it('checks again until the inbox of a session handed over idle can be read', async () => {
+    const { runtime, openCode, handOver } = await start();
+    const answer = openCode.fetchImpl.getMockImplementation();
+    let failures = 0;
+    // More failures than the rechecks every quiet session gets.
+    openCode.fetchImpl.mockImplementation(async (url, init) => {
+      if (failures < 6 && new URL(url).pathname.endsWith('/ses_old/inbox')) {
+        failures += 1;
+        return json({ error: 'down' }, 503);
+      }
+      return answer(url, init);
+    });
+    await handOver('ses_old');
+    await vi.waitFor(() => expect(entryOf(runtime, 'ses_old').awaitingTurn).toBeUndefined());
+    expect(failures).toBe(6);
   });
 
   it.each([
