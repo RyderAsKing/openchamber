@@ -380,8 +380,8 @@ export function createDispatchResultsRuntime({
   };
   const retryLater = (sessionId: string) => arm(sessionId, nextRetryDelay(sessionId));
 
-  const scheduleNext = (sessionId: string, holdMs: number | undefined) => {
-    if (hasRefused(sessionId)) {
+  const scheduleNext = (sessionId: string, holdMs: number | undefined, { retry } = { retry: false }) => {
+    if (retry || hasRefused(sessionId)) {
       const delay = Math.min(nextRetryDelay(sessionId), holdMs ?? Infinity);
       if (!timers.hasEvent(sessionId)) arm(sessionId, delay);
       return;
@@ -527,8 +527,8 @@ export function createDispatchResultsRuntime({
     }
   };
 
-  const { readTeam, flushWhenNobodyWorks } = createTeamStanding({
-    watchReports, readRemoteTeam, entries, load, readInbox,
+  const { readTeam, flushWhenNobodyWorks, readAfterInbox } = createTeamStanding({
+    watchReports, readRemoteTeam, entries, load, readInbox, persist,
     readRunning: activityProbe.fetchActiveSessionStatuses,
     isUnsettled: (sessionId) => ticking.has(sessionId) || timers.hasEvent(sessionId),
     isStopped: () => stopped,
@@ -546,7 +546,7 @@ export function createDispatchResultsRuntime({
         if (outcome === 'aborted' && stopped) return;
         if (outcome !== 'sent' && outcome !== 'aborted') arm(sessionId, Math.min(waitCheckMs, BUSY_PARENT_RECHECK_MS));
       }
-      const watched = await readWatchedSession(sessionId);
+      const { watched, settleUnprompted } = await readAfterInbox(sessionId, () => readWatchedSession(sessionId));
       if (watched === null) return retryLater(sessionId);
       if (watched.kind !== 'deleted') await releaseBeforeDropping(sessionId, watched);
       if (watched.kind !== 'deleted') {
@@ -639,7 +639,7 @@ export function createDispatchResultsRuntime({
         await persist(group.map(({ entry }) => entry.id));
         console.log(`[dispatch-results] delivered the ${outcome.state} result of ${sessionId} to ${entry.parentSessionId}`);
       }
-      scheduleNext(sessionId, holdMs);
+      scheduleNext(sessionId, holdMs, await settleUnprompted());
       if (!waiting) {
         settleChecks.delete(sessionId);
         return;

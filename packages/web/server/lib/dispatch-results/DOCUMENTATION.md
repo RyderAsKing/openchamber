@@ -124,7 +124,8 @@ until a load succeeds; one malformed entry is dropped alone. At most 200
 entries. A registration that finds 200 frees the place of the follower that
 has been idle longest (oldest cursor, `afterIdleId`; message ids rise with
 time) and owes nothing: its answer went out (`awaitingTurn` is set at registration
-and on every new prompt to the pair, and cleared when a turn is delivered),
+and on every new prompt to the pair, and cleared when a turn is delivered or when
+no turn is coming, *Why a session handed over idle owes nothing*),
 nothing of it is held, minted or waiting, a check-in is not out, OpenCode does
 not list it as running, and no timer or tick of this server is on it. With no
 such follower, or when the running sessions cannot be read, the registration
@@ -151,6 +152,20 @@ follower that still owes an answer and one that still runs never give their
 place. When only those are left the registration is refused, a promise not
 yet made: the tool answers `not-scheduled` and tells the agent to read the
 answer itself, so no agent waits for a message that cannot come.
+
+### Why a session handed over idle owes nothing
+
+A hand-over registers an idle session without a prompt, so no turn comes that
+would clear its `awaitingTurn`, and its lead's batch would wait for it. The entry
+cannot tell: a fork that was just prompted has the same fields. So the tick asks
+OpenCode and clears the mark of a local follower with a cursor and no recorded
+prompt (`promptedAt`, `asked`) only when the session does not run, its inbox
+holds no user prompt, and its history has no unended turn and none after the
+cursor. The inbox is read before the history, because a prompt that starts in
+between moves from one to the other. A failed read keeps the mark and is tried
+again. The same tick clears the mark from entries an older server saved. A
+session handed over without a cursor, or whose last turn has no idle record,
+keeps the mark until a turn is delivered.
 
 ## When the turn is over
 
