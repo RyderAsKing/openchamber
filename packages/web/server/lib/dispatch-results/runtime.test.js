@@ -320,12 +320,12 @@ describe('a lead whose reports are batched', () => {
       run.emit({ type: 'session.status', properties: { sessionID: id, status: { type: 'idle' } } });
     };
     const reported = (count) => vi.waitFor(() => expect(watch.read('ses_parent', {}).events).toHaveLength(count));
-    /** Hands an existing session with one finished turn to the lead through the real hand-over, which sends it no prompt. */
-    const handOver = async (id) => {
+    /** Hands an existing session to the lead through the real hand-over, which sends it no prompt. */
+    const handOver = async (id, { history = [user(1), assistant('Old answer', 2), idle('succeeded', 3)], readable = true } = {}) => {
       const { sessions, records } = openCode.state;
       sessions.ses_parent = { id: 'ses_parent', metadata: { openchamber: { lead: { at: 1 } } } };
       sessions[id] = { id, title: 'Old work' };
-      records[id] = [user(1), assistant('Old answer', 2), idle('succeeded', 3)];
+      records[id] = history;
       openCode.state.unreported.add(id);
       const client = {
         session: {
@@ -333,7 +333,12 @@ describe('a lead whose reports are batched', () => {
           update: async ({ sessionID, permissions }) => { sessions[sessionID] = { ...sessions[sessionID], permissions }; },
           synthetic: async () => {},
         },
-        message: { list: async ({ sessionID }) => ({ data: [...records[sessionID]].reverse() }) },
+        message: {
+          list: async ({ sessionID }) => {
+            if (!readable) throw new Error('down');
+            return { data: [...records[sessionID]].reverse() };
+          },
+        },
       };
       await createLeadHandover({
         resolveSessionDirectory: async () => '/repo',
@@ -347,21 +352,24 @@ describe('a lead whose reports are batched', () => {
         isBusy: async (sessionId) => Boolean(openCode.state.active[sessionId]),
         registerResult: run.runtime.register,
         createError: (message, status) => Object.assign(new Error(message), { status }),
-        now: () => 1_000,
+        now: () => 5,
       }).handOver(id, 'ses_parent');
     };
     return { ...run, openCode, sent, watch, child, end, reported, handOver };
   };
 
   it.each([
-    ['with only the session that reports', false],
-    ['with an idle session that was handed to it and got no prompt', true],
+    ['with only the session that reports', null],
+    ['with an idle session that was handed to it and got no prompt', { cursor: 'msg_i3' }],
+    ['with a session handed to it that never had a turn', { cursor: null, history: [] }],
+    ['with an idle session whose history could not be read when it was handed over', { cursor: undefined, readable: false }],
   ])('gets a finished report at once %s', async (_, handedOver) => {
     const { runtime, sent, watch, child, end, reported, handOver } = await start();
     if (handedOver) {
-      await handOver('ses_old');
+      await handOver('ses_old', handedOver);
       await settle();
-      expect(runtime.pending()).toEqual([expect.objectContaining({ sessionId: 'ses_old', follow: true, afterIdleId: 'msg_i3' })]);
+      expect(runtime.pending()).toMatchObject([{ sessionId: 'ses_old', follow: true }]);
+      expect(runtime.pending()[0].afterIdleId).toBe(handedOver.cursor);
     }
     await child('ses_one');
     end('ses_one');
