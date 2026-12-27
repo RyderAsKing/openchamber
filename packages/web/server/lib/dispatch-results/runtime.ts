@@ -640,12 +640,9 @@ export function createDispatchResultsRuntime({
         console.log(`[dispatch-results] delivered the ${outcome.state} result of ${sessionId} to ${entry.parentSessionId}`);
       }
       scheduleNext(sessionId, holdMs, await settleUnprompted());
-      if (!waiting) {
-        settleChecks.delete(sessionId);
-        return;
-      }
+      if (!waiting) settleChecks.delete(sessionId);
       const spent = settleChecks.get(sessionId) ?? 0;
-      if (spent < SETTLE_RECHECKS) {
+      if (waiting && spent < SETTLE_RECHECKS) {
         settleChecks.set(sessionId, spent + 1);
         arm(sessionId, Math.min(settleRecheckMs, holdMs ?? settleRecheckMs));
       }
@@ -685,6 +682,7 @@ export function createDispatchResultsRuntime({
     const baseline = afterIdleSchema.safeParse(afterIdleId);
     if (afterIdleId !== undefined && baseline.success) entry.afterIdleId = baseline.data;
     const registration = await saveRegistration(entry);
+    settleChecks.delete(watched);
     arm(watched);
     return registration;
   };

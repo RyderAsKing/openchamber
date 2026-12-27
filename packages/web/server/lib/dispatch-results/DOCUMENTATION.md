@@ -159,7 +159,7 @@ A hand-over registers an idle session without a prompt, so no turn comes that
 would clear its `awaitingTurn`, and its lead's batch would wait for it. The entry
 cannot tell: a new child or fork that was just prompted has the same fields. So
 the tick asks OpenCode and clears the mark of a local follower with no recorded
-prompt (`promptedAt`, `asked`) only when the session does not run, its inbox
+prompt (`asked`) only when the session does not run, its inbox
 holds no user prompt, and its history has no unended turn and none after the
 cursor, or after `dispatchedAt` without one. A child is registered after its
 prompt was sent, so the prompt is in one of the two. The inbox is read before the
@@ -167,6 +167,13 @@ history, because a prompt that starts in between moves from one to the other. A
 failed read keeps the mark and is tried again. The same tick clears the mark from
 entries an older server saved. A last turn with no idle record keeps the mark,
 because OpenChamber may still resume it.
+
+`promptedAt` alone proves no prompt. A session that is taken over and handed back
+to the same lead before its follower is dropped folds into that follower, which
+sets `promptedAt` although nothing was sent. When it changes during the check,
+the mark stays, because a prompt may have arrived after the inbox was read. Every
+registration starts the settle rechecks again: a session handed to another lead
+may have used them up, and its new entry follows only from the second tick on.
 
 ## When the turn is over
 

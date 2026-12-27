@@ -39,7 +39,7 @@ const promptSchema = z.object({ type: z.literal('user') });
 const holdsPrompt = (inbox: unknown[]) => inbox.some((item) => promptSchema.safeParse(item).success);
 
 const mayOweNothing = (entry: DispatchEntry) => Boolean(entry.follow && entry.awaitingTurn)
-  && !entry.remoteOwner && entry.promptedAt === undefined && !entry.asked;
+  && !entry.remoteOwner && !entry.asked;
 
 const isWorking = ({ state }: AgentStanding) => state === 'working';
 
@@ -91,11 +91,15 @@ export const createTeamStanding = ({ watchReports, readRemoteTeam, entries, load
   };
 
   const readAfterInbox = async <Session extends { kind: string; records?: unknown[] }>(sessionId: string, readSession: () => Promise<Session | null>) => {
-    const unprompted = Array.from(entries.values()).filter((entry) => entry.sessionId === sessionId && mayOweNothing(entry));
+    const unprompted = Array.from(entries.values())
+      .filter((entry) => entry.sessionId === sessionId && mayOweNothing(entry))
+      .map((entry) => ({ entry, promptedAt: entry.promptedAt }));
     const inbox = unprompted.length > 0 ? await readInbox(sessionId) : [];
     const watched = await readSession();
     const settleUnprompted = async (): Promise<{ retry: boolean }> => {
-      const open = unprompted.filter((entry) => !isStopped() && entries.get(entry.id) === entry && mayOweNothing(entry));
+      const open = unprompted
+        .filter(({ entry, promptedAt }) => !isStopped() && entries.get(entry.id) === entry && entry.promptedAt === promptedAt && mayOweNothing(entry))
+        .map(({ entry }) => entry);
       if (inbox === null) return { retry: open.length > 0 };
       const records = watched?.records;
       if (!records || holdsPrompt(inbox) || hasUnendedTurn(records)) return { retry: false };
