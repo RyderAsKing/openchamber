@@ -321,9 +321,9 @@ describe('a lead whose reports are batched', () => {
     };
     const reported = (count) => vi.waitFor(() => expect(watch.read('ses_parent', {}).events).toHaveLength(count));
     /** Hands an existing session to the lead through the real hand-over, which sends it no prompt. */
-    const handOver = async (id, { history = [user(1), assistant('Old answer', 2), idle('succeeded', 3)], readable = true } = {}) => {
+    const handOver = async (id, { history = [user(1), assistant('Old answer', 2), idle('succeeded', 3)], readable = true, leadId = 'ses_parent' } = {}) => {
       const { sessions, records } = openCode.state;
-      sessions.ses_parent = { id: 'ses_parent', metadata: { openchamber: { lead: { at: 1 } } } };
+      sessions[leadId] = { id: leadId, metadata: { openchamber: { lead: { at: 1 } } } };
       sessions[id] = { id, title: 'Old work' };
       records[id] = history;
       openCode.state.unreported.add(id);
@@ -353,7 +353,7 @@ describe('a lead whose reports are batched', () => {
         registerResult: run.runtime.register,
         createError: (message, status) => Object.assign(new Error(message), { status }),
         now: () => 5,
-      }).handOver(id, 'ses_parent');
+      }).handOver(id, leadId);
     };
     return { ...run, openCode, sent, watch, child, end, reported, handOver };
   };
@@ -363,8 +363,17 @@ describe('a lead whose reports are batched', () => {
     ['with an idle session that was handed to it and got no prompt', { cursor: 'msg_i3' }],
     ['with a session handed to it that never had a turn', { cursor: null, history: [] }],
     ['with an idle session whose history could not be read when it was handed over', { cursor: undefined, readable: false }],
+    ['with an idle session that was taken over from another lead first', { cursor: 'msg_i3', firstLead: 'ses_other' }],
+    ['with an idle session that was taken over and handed back to it', { cursor: 'msg_i3', firstLead: 'ses_parent' }],
   ])('gets a finished report at once %s', async (_, handedOver) => {
-    const { runtime, sent, watch, child, end, reported, handOver } = await start();
+    const { runtime, openCode, sent, watch, child, end, reported, handOver } = await start();
+    if (handedOver?.firstLead) {
+      await handOver('ses_old', { leadId: handedOver.firstLead });
+      await vi.waitFor(() => expect(runtime.pending()[0].awaitingTurn).toBeUndefined());
+      // The first check and its three rechecks, so none is left for the second hand-over.
+      await vi.waitFor(() => expect(openCode.fetchImpl.mock.calls.filter(([url]) => new URL(url).pathname.endsWith('/ses_old/message'))).toHaveLength(4));
+      await settle();
+    }
     if (handedOver) {
       await handOver('ses_old', handedOver);
       await settle();
@@ -547,6 +556,21 @@ describe('a lead whose reports are batched', () => {
     await runtime.register({ parentSessionId: 'ses_other', sessionId: 'ses_fork', dispatchedAt: 900, afterIdleId: 'msg_i3' });
     await settle();
     expect(runtime.pending().find(({ parentSessionId }) => parentSessionId === 'ses_parent')).toMatchObject({ follow: true, awaitingTurn: true });
+  });
+
+  it('keeps waiting for a command that is sent to a handed-over session during the check', async () => {
+    const { runtime, openCode, handOver } = await start({ settleRecheckMs: 60_000 });
+    await handOver('ses_old');
+    await settle();
+    // A command whose place in the history could not be read is recorded without a prompt.
+    afterHistoryRead(openCode, 'ses_old', async () => {
+      openCode.state.inbox.ses_old = [queuedPrompt];
+      await runtime.register({ parentSessionId: 'ses_parent', sessionId: 'ses_old', dispatchedAt: 1_100, afterIdleId: 'msg_i3' });
+    });
+    await runtime.register({ parentSessionId: 'ses_parent', sessionId: 'ses_old', dispatchedAt: 1_000, afterIdleId: 'msg_i3' });
+    await settle();
+    expect(openCode.state.inbox.ses_old).toEqual([queuedPrompt]);
+    expect(entryOf(runtime, 'ses_old')).toMatchObject({ awaitingTurn: true, promptedAt: 1_100 });
   });
 
   it('checks again until the inbox of a session handed over idle can be read', async () => {
